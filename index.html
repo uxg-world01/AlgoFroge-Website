@@ -977,42 +977,64 @@ Output ONLY the code. No markdown fences, no explanations — pure code with inl
       body: JSON.stringify({ prompt })
     });
 
-    const text = await response.text();
-    console.log("Raw server response:", text);
-
-    let data = null;
-    try {
-      data = JSON.parse(text);
-      console.log("Parsed:", data);
-    } catch (err) {
-      console.error("Server didn't return JSON:", text);
-      showToast("❌ Server error — check browser console");
-      return;
-    }
-
     if (!response.ok) {
-      console.error("Server error:", data);
-      showToast("❌ " + (data.error || "Request failed"));
-      return;
+      let data = {};
+      try { data = await response.json(); } catch {}
+      throw new Error(data.error || `Request failed (${response.status})`);
     }
 
-    const code = data.response || "";
-
-    state.generatedCode = code;
-    state.lastSymbol = symbol;
-    state.lastFileExt = fileExt;
-
+    const codeEl = document.getElementById('code-output');
+    codeEl.textContent = '';
+    state.generatedCode = '';
     document.getElementById('code-placeholder').style.display = 'none';
     document.getElementById('code-toolbar').style.display = 'flex';
-    const codeEl = document.getElementById('code-output');
     codeEl.style.display = 'block';
-    codeEl.textContent = code;
-    document.getElementById('code-lang-badge').textContent = `${langLabel} · ${data.provider}`;
+
+    let buffer = '';
+    let provider = 'Ollama';
+    let completed = false;
+    let streamError = null;
+    const decoder = new TextDecoder();
+
+    const processFrame = (frame) => {
+      const dataLine = frame.split(/\r?\n/).find(line => line.startsWith('data:'));
+      if (!dataLine) return;
+      const event = JSON.parse(dataLine.slice(5).trim());
+
+      if (event.type === 'provider') {
+        provider = event.provider;
+        document.getElementById('code-lang-badge').textContent = `${langLabel} · ${provider}`;
+      } else if (event.type === 'token') {
+        codeEl.textContent += event.text;
+        codeEl.scrollTop = codeEl.scrollHeight;
+      } else if (event.type === 'error') {
+        streamError = new Error(event.message || 'Generation failed');
+      } else if (event.type === 'done') {
+        completed = true;
+      }
+    };
+
+    const reader = response.body.getReader();
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() || '';
+      frames.forEach(processFrame);
+      if (done) break;
+    }
+    if (buffer.trim()) processFrame(buffer);
+    if (streamError) throw streamError;
+    if (!completed) throw new Error('Generation stream ended unexpectedly');
+
+    state.generatedCode = codeEl.textContent;
+    state.lastSymbol = symbol;
+    state.lastFileExt = fileExt;
 
     buildExplanation(lang, market, symbol, patterns, srMethod, sl, tf);
     buildBacktestNotes(symbol, tf);
 
-    showToast('✅ Script generated via ' + data.provider + '!');
+    showToast('✅ Script generated via ' + provider + '!');
   } catch (err) {
     showToast('❌ Error: ' + err.message);
     console.error(err);

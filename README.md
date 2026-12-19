@@ -2,11 +2,12 @@
 
 AlgoForge is a browser-based trading strategy generator that turns user inputs into AI-assisted algorithm ideas and script-ready output for multiple markets and programming languages.
 
-The project includes a frontend UI for selecting strategy parameters and a Node.js backend that calls AI providers (DeepSeek and Gemini) to generate trading logic. The app is designed for quick experimentation with market conditions, candlestick setups, risk rules, and executable strategy scripts.
+The project includes a frontend UI for selecting strategy parameters and a Node.js backend that calls a local Ollama model, with optional DeepSeek and Gemini fallbacks, to generate trading logic. The app is designed for quick experimentation with market conditions, candlestick setups, risk rules, and executable strategy scripts.
 
 ## Features
 
-- AI-powered strategy generation
+- AI-powered strategy generation with live token streaming
+- Local Ollama model support, with optional cloud provider fallbacks
 - Multi-market support for forex, crypto, stocks, commodities, and indices
 - Multiple output languages: Python, MQL5, Java, C, and C++
 - Candlestick pattern selection
@@ -15,13 +16,14 @@ The project includes a frontend UI for selecting strategy parameters and a Node.
 - Stop-loss and take-profit configuration
 - Copy and download generated code
 - Responsive modern interface
-- Automatic fallback between DeepSeek and Gemini APIs
+- Automatic fallback to configured DeepSeek or Gemini APIs if Ollama is unavailable
 
 ## Tech stack
 
 - HTML, CSS, and JavaScript frontend
 - Express.js backend
 - Node.js server runtime
+- Ollama local model integration
 - OpenAI-compatible DeepSeek integration
 - Google Gemini integration
 - dotenv environment configuration
@@ -48,7 +50,8 @@ HTML_FILES/
 
 - Node.js 18+
 - npm
-- At least one AI API key from either DeepSeek or Gemini
+- Ollama installed and running for local generation
+- Optional DeepSeek or Gemini API keys for cloud fallback
 
 ## Installation
 
@@ -65,15 +68,26 @@ cd HTML_FILES
 npm install
 ```
 
-3. Create your environment file:
+3. Install and start Ollama, then download the default coding model:
+
+```bash
+ollama pull beru:latest
+ollama serve
+```
+
+4. Create your environment file:
 
 ```bash
 cp .env_example .env
 ```
 
-4. Add your API keys in `.env`:
+5. Configure the local model in `.env`. Cloud keys are optional and are only used as fallbacks:
 
 ```env
+# Ollama
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_MODEL=beru:latest
+
 # DeepSeek
 DEEPSEEK_API_KEY_1=your_key_here
 DEEPSEEK_API_KEY_2=
@@ -103,17 +117,51 @@ Then open:
 http://localhost:3000
 ```
 
+## Docker
+
+Docker runs the AlgoForge web server in a container. Ollama runs separately on the host; the model is not included in the image. Pull the model configured in `.env` before starting Ollama:
+
+```bash
+ollama pull beru:latest
+```
+
+On Linux, make Ollama reachable from the Docker bridge. Ollama does not provide authentication by default, so allow access only from trusted local networks and restrict inbound access with your firewall:
+
+```bash
+OLLAMA_HOST=0.0.0.0:11434 ollama serve
+```
+
+Build the image from the project directory:
+
+```bash
+docker build -t algoforge .
+```
+
+Run the web server and pass your local environment settings into the container:
+
+```bash
+docker run --rm --name algoforge \
+  -p 3000:3000 \
+  --add-host=host.docker.internal:host-gateway \
+  --env-file .env \
+  -e OLLAMA_BASE_URL=http://host.docker.internal:11434 \
+  algoforge
+```
+
+Open [http://localhost:3000](http://localhost:3000). On Docker Desktop, `host.docker.internal` is built in, so omit the `--add-host` option. Set `OLLAMA_BASE_URL` to the address reachable from the container if Ollama runs on another machine. The `.dockerignore` file prevents local `.env` files and `node_modules` from being copied into the image; pass secrets at runtime with `--env-file` instead.
+
 ## How it works
 
 - The frontend collects strategy inputs such as market, language, risk profile, and pattern preferences.
 - The browser sends a prompt to the backend API.
-- The backend tries DeepSeek first.
-- If DeepSeek fails, it falls back to Gemini.
-- The returned response is displayed in the app and can be copied or downloaded.
+- The backend sends the prompt to Ollama's streaming generate endpoint.
+- The frontend displays each generated token as it arrives.
+- If Ollama is unavailable before generation starts, configured DeepSeek or Gemini providers are used as fallbacks.
+- The completed response can be copied or downloaded.
 
 ## API endpoint
 
-The backend exposes:
+The backend exposes a streaming endpoint:
 
 ```http
 POST /api/generate
@@ -127,13 +175,14 @@ Example request body:
 }
 ```
 
-Example response:
+Responses use Server-Sent Events. For example:
 
-```json
-{
-  "provider": "DeepSeek",
-  "response": "...generated trading strategy..."
-}
+```text
+data: {"type":"provider","provider":"Ollama"}
+
+data: {"type":"token","text":"...generated text..."}
+
+data: {"type":"done"}
 ```
 
 ## Notes

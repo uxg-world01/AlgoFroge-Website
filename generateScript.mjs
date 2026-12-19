@@ -27,17 +27,16 @@ const geminiKeys = [
   process.env.GEMINI_API_KEY_2,
   process.env.GEMINI_API_KEY_3,
 ].filter(Boolean);
+const ollamaBaseUrl = (process.env.OLLAMA_BASE_URL || "http://127.0.0.1:11434").replace(/\/$/, "");
+const ollamaModel = process.env.OLLAMA_MODEL || "qwen2.5-coder:7b";
 
 // ───────── DEBUG: keys load hui ya nahi ─────────
 console.log("─────────────────────────────");
+console.log("Ollama model        :", ollamaModel);
+console.log("Ollama endpoint     :", ollamaBaseUrl);
 console.log("DeepSeek keys loaded:", deepseekKeys.length);
 console.log("Gemini keys loaded  :", geminiKeys.length);
 console.log("─────────────────────────────");
-
-if (deepseekKeys.length === 0 && geminiKeys.length === 0) {
-  console.warn("⚠️  Koi bhi API key load nahi hui! .env file check karo.");
-  console.warn("    File path hona chahiye:", path.join(__dirname, ".env"));
-}
 
 // ───────── DeepSeek ─────────
 async function askDeepSeek(prompt) {
@@ -80,6 +79,78 @@ async function askGemini(prompt) {
   throw lastError || new Error("No Gemini keys available");
 }
 
+function sendEvent(res, event) {
+  if (!res.writableEnded) {
+    res.write(`data: ${JSON.stringify(event)}\n\n`);
+  }
+}
+
+async function streamOllama(prompt, res, signal) {
+  const response = await fetch(`${ollamaBaseUrl}/api/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model: ollamaModel, prompt, stream: true }),
+    signal,
+  });
+
+  if (!response.ok) {
+    const details = await response.text();
+    throw new Error(`Ollama request failed (${response.status}): ${details}`);
+  }
+  if (!response.body) throw new Error("Ollama returned an empty stream");
+
+  sendEvent(res, { type: "provider", provider: "Ollama" });
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let hasOutput = false;
+
+  const processLine = (line) => {
+    if (!line.trim()) return;
+    const item = JSON.parse(line);
+    if (item.error) throw new Error(item.error);
+    if (item.response) {
+      hasOutput = true;
+      sendEvent(res, { type: "token", text: item.response });
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      for (const line of lines) processLine(line);
+      if (done) break;
+    }
+    processLine(buffer);
+  } catch (err) {
+    err.partialOutput = hasOutput;
+    throw err;
+  }
+  return hasOutput;
+}
+
+async function getCloudFallback(prompt) {
+  let lastError;
+  if (deepseekKeys.length > 0) {
+    try {
+      return { provider: "DeepSeek", text: await askDeepSeek(prompt) };
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  if (geminiKeys.length > 0) {
+    try {
+      return { provider: "Gemini", text: await askGemini(prompt) };
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError || new Error("Ollama is unavailable and no cloud fallback keys are configured.");
+}
+
 // ───────── API ROUTE ─────────
 app.post("/api/generate", async (req, res) => {
   const { prompt } = req.body || {};
@@ -88,20 +159,58 @@ app.post("/api/generate", async (req, res) => {
     return res.status(400).json({ error: "Prompt is required" });
   }
 
+  const controller = new AbortController();
+  let clientDisconnected = false;
+  req.on("aborted", () => {
+    clientDisconnected = true;
+    controller.abort();
+  });
+  res.on("close", () => {
+    if (!res.writableEnded) {
+      clientDisconnected = true;
+      controller.abort();
+    }
+  });
+
   try {
-    const answer = await askDeepSeek(prompt);
-    return res.status(200).json({ provider: "DeepSeek", response: answer });
-  } catch (deepErr) {
-    console.log("DeepSeek failed. Switching to Gemini...");
+    res.status(200);
+    res.set({
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    res.flushHeaders();
+
     try {
-      const answer = await askGemini(prompt);
-      return res.status(200).json({ provider: "Gemini", response: answer });
-    } catch (geminiErr) {
-      return res.status(500).json({
-        error: "All AI providers failed.",
-        deepseek: deepErr.message,
-        gemini: geminiErr.message,
-      });
+      await streamOllama(prompt, res, controller.signal);
+    } catch (ollamaError) {
+      if (clientDisconnected) return;
+      if (ollamaError.partialOutput) {
+        sendEvent(res, { type: "error", message: ollamaError.message });
+        res.end();
+        return;
+      }
+      console.warn("Ollama failed; trying configured cloud fallback:", ollamaError.message);
+      try {
+        const fallback = await getCloudFallback(prompt);
+        sendEvent(res, { type: "provider", provider: fallback.provider });
+        const characters = Array.from(fallback.text || "");
+        for (let index = 0; index < characters.length; index += 80) {
+          if (clientDisconnected) return;
+          sendEvent(res, { type: "token", text: characters.slice(index, index + 80).join("") });
+        }
+      } catch (fallbackError) {
+        sendEvent(res, { type: "error", message: fallbackError.message });
+      }
+    }
+
+    sendEvent(res, { type: "done" });
+    res.end();
+  } catch (err) {
+    if (!clientDisconnected) {
+      sendEvent(res, { type: "error", message: err.message });
+      res.end();
     }
   }
 });

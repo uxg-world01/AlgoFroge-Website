@@ -1,4 +1,9 @@
 node_modules
+.git
+.env
+.env.*
+coverage
+npm-debug.log*node_modules
 npm-debug.log
 Dockerfile
 .dockerignore
