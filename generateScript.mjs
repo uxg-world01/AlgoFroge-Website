@@ -103,14 +103,14 @@ async function streamOllama(prompt, res, signal) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  let hasOutput = false;
+  let generatedText = "";
 
   const processLine = (line) => {
     if (!line.trim()) return;
     const item = JSON.parse(line);
     if (item.error) throw new Error(item.error);
     if (item.response) {
-      hasOutput = true;
+      generatedText += item.response;
       sendEvent(res, { type: "token", text: item.response });
     }
   };
@@ -126,10 +126,60 @@ async function streamOllama(prompt, res, signal) {
     }
     processLine(buffer);
   } catch (err) {
-    err.partialOutput = hasOutput;
+    err.partialOutput = generatedText.length > 0;
     throw err;
   }
-  return hasOutput;
+  if (!generatedText.trim()) throw new Error("Ollama returned an empty script");
+  return generatedText;
+}
+
+function buildInsightsPrompt(requestPrompt, script) {
+  return `Review the user's request and the exact generated trading script below. Write a concise, specific explanation of what the script actually implements, then a practical backtest plan tailored to its symbols, timeframe, data inputs, and order logic.
+
+Do not claim the strategy has been tested. Do not invent win rates, returns, profit factors, drawdowns, signal counts, or other measured results. State clearly that those results require running a real backtest with historical data, fees, and slippage. Mention concrete limitations or missing pieces visible in the script.
+
+Return only a JSON object with two string properties: "explanation" and "backtestNotes".
+
+USER REQUEST:
+${requestPrompt}
+
+GENERATED SCRIPT:
+${script}`;
+}
+
+function parseInsights(text) {
+  const cleaned = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  const insights = JSON.parse(cleaned);
+  if (typeof insights.explanation !== "string" || typeof insights.backtestNotes !== "string") {
+    throw new Error("AI notes did not contain explanation and backtestNotes text.");
+  }
+  return insights;
+}
+
+async function generateInsights(provider, requestPrompt, script, signal) {
+  const prompt = buildInsightsPrompt(requestPrompt, script);
+  let responseText;
+
+  if (provider === "Ollama") {
+    const response = await fetch(`${ollamaBaseUrl}/api/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: ollamaModel, prompt, format: "json", stream: false }),
+      signal,
+    });
+    if (!response.ok) {
+      throw new Error(`Ollama notes request failed (${response.status}): ${await response.text()}`);
+    }
+    const result = await response.json();
+    if (result.error) throw new Error(result.error);
+    responseText = result.response;
+  } else if (provider === "DeepSeek") {
+    responseText = await askDeepSeek(prompt);
+  } else {
+    responseText = await askGemini(prompt);
+  }
+
+  return parseInsights(responseText || "");
 }
 
 async function getCloudFallback(prompt) {
@@ -155,7 +205,7 @@ async function getCloudFallback(prompt) {
 app.post("/api/generate", async (req, res) => {
   const { prompt } = req.body || {};
 
-  if (!prompt) {
+  if (typeof prompt !== "string" || !prompt.trim()) {
     return res.status(400).json({ error: "Prompt is required" });
   }
 
@@ -182,8 +232,10 @@ app.post("/api/generate", async (req, res) => {
     });
     res.flushHeaders();
 
+    let provider = "Ollama";
+    let generatedScript = "";
     try {
-      await streamOllama(prompt, res, controller.signal);
+      generatedScript = await streamOllama(prompt, res, controller.signal);
     } catch (ollamaError) {
       if (clientDisconnected) return;
       if (ollamaError.partialOutput) {
@@ -194,15 +246,28 @@ app.post("/api/generate", async (req, res) => {
       console.warn("Ollama failed; trying configured cloud fallback:", ollamaError.message);
       try {
         const fallback = await getCloudFallback(prompt);
-        sendEvent(res, { type: "provider", provider: fallback.provider });
-        const characters = Array.from(fallback.text || "");
+        provider = fallback.provider;
+        generatedScript = fallback.text || "";
+        sendEvent(res, { type: "provider", provider });
+        const characters = Array.from(generatedScript);
         for (let index = 0; index < characters.length; index += 80) {
           if (clientDisconnected) return;
           sendEvent(res, { type: "token", text: characters.slice(index, index + 80).join("") });
         }
       } catch (fallbackError) {
         sendEvent(res, { type: "error", message: fallbackError.message });
+        res.end();
+        return;
       }
+    }
+
+    if (clientDisconnected) return;
+    sendEvent(res, { type: "analysis_start" });
+    try {
+      const insights = await generateInsights(provider, prompt, generatedScript, controller.signal);
+      sendEvent(res, { type: "analysis", ...insights });
+    } catch (analysisError) {
+      sendEvent(res, { type: "analysis_error", message: analysisError.message });
     }
 
     sendEvent(res, { type: "done" });

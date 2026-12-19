@@ -362,6 +362,10 @@
   .explanation-body {
     padding: 24px; overflow-y: auto; max-height: 600px;
   }
+  .ai-notes-text {
+    font-size: 13px; color: var(--muted2); line-height: 1.75;
+    white-space: pre-wrap; overflow-wrap: anywhere;
+  }
   .exp-section { margin-bottom: 24px; }
   .exp-section h3 {
     font-size: 13px; font-weight: 700; color: var(--accent);
@@ -548,6 +552,18 @@
 
   <!-- LEFT PANEL: Config -->
   <div>
+
+    <div class="panel" style="margin-bottom:16px">
+      <div class="panel-header">
+        <div class="panel-title"><span class="dot"></span> Your Request</div>
+      </div>
+      <div class="panel-body">
+        <div class="form-group" style="margin-bottom:0">
+          <label class="form-label" for="user-prompt">Prompt</label>
+          <textarea class="user-prompt" id="user-prompt" rows="4" placeholder="Describe the script you want. Example: Create a BTCUSDT breakout strategy using a 20-period EMA and ATR-based stops."></textarea>
+        </div>
+      </div>
+    </div>
 
     <!-- Language -->
     <div class="panel" style="margin-bottom:16px">
@@ -921,7 +937,11 @@ function switchTab(name, btn) {
 // ─── GENERATE SCRIPT ──────────────────────────────────────────────────────────
 async function generateScript() {
   const patterns = state.patterns;
-  if (patterns.length === 0) { showToast('⚠️ Select at least one candlestick pattern'); return; }
+  const customPrompt = document.getElementById('user-prompt').value.trim();
+  if (!customPrompt && patterns.length === 0) {
+    showToast('Enter a request or select at least one candlestick pattern');
+    return;
+  }
 
   const btn = document.getElementById('gen-btn');
   btn.classList.add('loading');
@@ -942,33 +962,31 @@ async function generateScript() {
   const langLabel = {python:'Python',mql5:'MQL5 (MetaTrader 5)',java:'Java',c:'C',cpp:'C++'}[lang];
   const fileExt = {python:'.py',mql5:'.mq5',java:'.java',c:'.c',cpp:'.cpp'}[lang];
 
-  const prompt = `You are an expert algorithmic trading developer. Generate a complete, production-ready ${langLabel} trading script/bot with the following specifications:
+  const prompt = `You are an expert algorithmic trading developer. Generate a complete, runnable ${langLabel} trading script.
 
-STRATEGY LOGIC:
-1. Market: ${market.toUpperCase()} — Symbol: ${symbol} — Timeframe: ${tf}
-2. Candlestick Patterns to detect (ALL of these): ${patterns.join(', ')}
-3. Support & Resistance: ${srMethod} method, lookback = ${lookback} candles
-4. Entry Rule: Pattern must form AT or NEAR a Support/Resistance level (within tolerance)
-   - Bullish pattern near Support → BUY
-   - Bearish pattern near Resistance → SELL
-5. Stop Loss: ${sl === 'candle_low' ? 'Place SL below signal candle low (for buys) or above candle high (for sells)' : sl === 'zone_edge' ? 'Place SL at the edge of the S/R zone' : 'Place SL using ATR(14) × 1.5 buffer'}
-6. Take Profit: Next S/R level in direction of trade
-7. Risk per trade: ${riskPct}% of account balance (calculate lot/position size accordingly)
-8. Max trades per day: ${maxTrades}
-${notes ? `9. Extra requirements: ${notes}` : ''}
+USER REQUEST (highest priority):
+${customPrompt || 'No freeform request was provided. Follow the structured settings below.'}
+
+STRUCTURED SETTINGS (use when the user request does not override them):
+- Market: ${market.toUpperCase()}
+- Symbol: ${symbol}
+- Timeframe: ${tf}
+- Selected candlestick patterns: ${patterns.length ? patterns.join(', ') : 'None selected'}
+- Support/resistance method: ${srMethod}, lookback ${lookback} candles
+- Stop loss: ${sl === 'candle_low' ? 'below the signal candle low for buys or above its high for sells' : sl === 'zone_edge' ? 'at the support/resistance zone edge' : 'ATR(14) multiplied by 1.5'}
+- Risk per trade: ${riskPct}% of account balance
+- Maximum trades per day: ${maxTrades}
+${notes ? `- Additional notes: ${notes}` : ''}
+
+When a specific user request conflicts with one of the structured settings, follow the user request. Do not force selected candle patterns if the request describes a different strategy.
 
 CODE REQUIREMENTS:
-- Complete, runnable script (not a skeleton)
-- Include all imports and dependencies
-- Clear comments explaining each section
-- Functions: detect_patterns(), find_sr_levels(), place_order(), risk_management()
-- For Python: use pandas + numpy for data, with broker-agnostic order placement function
-- For MQL5: use OnTick() structure with proper MetaTrader 5 trade functions
-- For Java: use proper class structure with interfaces
-- For C/C++: use proper structs and functions
-- Include a configuration section at the top for easy parameter tuning
+- Include necessary imports, configuration, and clear comments.
+- Implement real, internally consistent entry, exit, and risk-management logic appropriate to the request.
+- Avoid pretending that broker connections or backtesting have been performed.
+- Make the code suitable for ${langLabel} and do not include another programming language.
 
-Output ONLY the code. No markdown fences, no explanations — pure code with inline comments.`;
+Output only source code, without markdown fences or a prose explanation.`;
 
   try {
     const response = await fetch("/api/generate", {
@@ -989,11 +1007,14 @@ Output ONLY the code. No markdown fences, no explanations — pure code with inl
     document.getElementById('code-placeholder').style.display = 'none';
     document.getElementById('code-toolbar').style.display = 'flex';
     codeEl.style.display = 'block';
+    renderAiNotes('explanation-body', 'Waiting for the script before writing its explanation…');
+    renderAiNotes('backtest-body', 'Waiting for the script before preparing a backtest plan…');
 
     let buffer = '';
     let provider = 'Ollama';
     let completed = false;
     let streamError = null;
+    let analysisError = null;
     const decoder = new TextDecoder();
 
     const processFrame = (frame) => {
@@ -1007,6 +1028,16 @@ Output ONLY the code. No markdown fences, no explanations — pure code with inl
       } else if (event.type === 'token') {
         codeEl.textContent += event.text;
         codeEl.scrollTop = codeEl.scrollHeight;
+      } else if (event.type === 'analysis_start') {
+        renderAiNotes('explanation-body', 'Analyzing the generated script…');
+        renderAiNotes('backtest-body', 'Preparing a backtest plan for the generated script…');
+      } else if (event.type === 'analysis') {
+        renderAiNotes('explanation-body', event.explanation);
+        renderAiNotes('backtest-body', event.backtestNotes);
+      } else if (event.type === 'analysis_error') {
+        analysisError = event.message || 'AI notes could not be generated';
+        renderAiNotes('explanation-body', `AI explanation unavailable: ${analysisError}`);
+        renderAiNotes('backtest-body', `AI backtest notes unavailable: ${analysisError}`);
       } else if (event.type === 'error') {
         streamError = new Error(event.message || 'Generation failed');
       } else if (event.type === 'done') {
@@ -1031,10 +1062,9 @@ Output ONLY the code. No markdown fences, no explanations — pure code with inl
     state.lastSymbol = symbol;
     state.lastFileExt = fileExt;
 
-    buildExplanation(lang, market, symbol, patterns, srMethod, sl, tf);
-    buildBacktestNotes(symbol, tf);
-
-    showToast('✅ Script generated via ' + provider + '!');
+    showToast(analysisError
+      ? 'Script generated, but AI notes could not be completed.'
+      : 'Script and AI notes generated via ' + provider + '!');
   } catch (err) {
     showToast('❌ Error: ' + err.message);
     console.error(err);
@@ -1045,87 +1075,12 @@ Output ONLY the code. No markdown fences, no explanations — pure code with inl
   }
 }
 
-// ─── EXPLANATION ──────────────────────────────────────────────────────────────
-function buildExplanation(lang, market, symbol, patterns, srMethod, sl, tf) {
-  const srLabels = {
-    swing:'Swing High/Low detection',fractal:'Williams Fractal Points',
-    pivot:'Classic Pivot Points',zone:'Supply & Demand Zones',combined:'Multi-method combined'
-  };
-  const slLabels = {
-    candle_low:'Signal candle Low/High',zone_edge:'S/R Zone boundary',atr:'ATR(14) × 1.5'
-  };
-
-  document.getElementById('explanation-body').innerHTML = `
-    <div class="exp-section">
-      <h3>Strategy Overview</h3>
-      <p>This script implements a pure Price Action trading strategy for <strong>${symbol}</strong> on the <strong>${tf}</strong> timeframe. It identifies high-probability setups where candlestick pattern formations coincide with key support/resistance levels.</p>
-    </div>
-    <div class="exp-section">
-      <h3>Active Patterns</h3>
-      <p>${patterns.map(p => `<span class="exp-tag">${p.replace('_',' ')}</span>`).join('')}</p>
-    </div>
-    <div class="exp-section">
-      <h3>Entry Logic</h3>
-      <p><strong>Bullish Entry:</strong> A bullish reversal pattern (hammer, bullish engulfing, morning star, etc.) forms within the proximity tolerance of a support level → BUY signal is triggered.<br/><br/>
-      <strong>Bearish Entry:</strong> A bearish reversal pattern (shooting star, bearish engulfing, evening star, etc.) forms near a resistance level → SELL signal is triggered.<br/><br/>
-      The proximity tolerance is calculated as a percentage of the candle's ATR to avoid false confluences.</p>
-    </div>
-    <div class="exp-section">
-      <h3>Support & Resistance</h3>
-      <p>Using <strong>${srLabels[srMethod]}</strong> to map key levels. Levels are dynamically recalculated each bar to account for evolving market structure. Strong levels are identified by the number of times price has reacted from them.</p>
-    </div>
-    <div class="exp-section">
-      <h3>Stop Loss & Take Profit</h3>
-      <p>
-        <strong>Stop Loss:</strong> Placed at <em>${slLabels[sl]}</em> — this ensures the SL is logical and accounts for natural market noise.<br/><br/>
-        <strong>Take Profit:</strong> Automatically set at the next significant S/R level in the direction of the trade.
-      </p>
-    </div>
-    <div class="strategy-preview">
-      <h4>Trade Example (${symbol})</h4>
-      <div class="sp-row"><span class="sp-key">Pattern Found</span><span class="sp-val gold">Bullish Engulfing</span></div>
-      <div class="sp-row"><span class="sp-key">Signal Level</span><span class="sp-val">At Support Zone</span></div>
-      <div class="sp-row"><span class="sp-key">Entry Price</span><span class="sp-val">Market Price</span></div>
-      <div class="sp-row"><span class="sp-key">Stop Loss</span><span class="sp-val red">Below Signal Candle</span></div>
-      <div class="sp-row"><span class="sp-key">Take Profit</span><span class="sp-val green">Next Resistance</span></div>
-    </div>
-  `;
-}
-
-// ─── BACKTEST NOTES ───────────────────────────────────────────────────────────
-function buildBacktestNotes(symbol, tf) {
-  document.getElementById('backtest-body').innerHTML = `
-    <p style="font-size:13px;color:var(--muted2);margin-bottom:16px">
-      Estimated performance benchmarks based on price action strategies for ${symbol} — ${tf}. Run your own backtest to validate.
-    </p>
-    <div class="bt-metric-grid">
-      <div class="bt-metric"><div class="bt-metric-val pos">42–58%</div><div class="bt-metric-lbl">Est. Win Rate</div></div>
-      <div class="bt-metric"><div class="bt-metric-val pos">Positive</div><div class="bt-metric-lbl">Expectancy</div></div>
-      <div class="bt-metric"><div class="bt-metric-val neg">&lt;15%</div><div class="bt-metric-lbl">Max Drawdown</div></div>
-      <div class="bt-metric"><div class="bt-metric-val neu">3–8/wk</div><div class="bt-metric-lbl">Avg Signals</div></div>
-      <div class="bt-metric"><div class="bt-metric-val pos">~1.3</div><div class="bt-metric-lbl">Profit Factor</div></div>
-    </div>
-    <div class="exp-section" style="margin-top:4px">
-      <h3>Backtesting Guide</h3>
-      <p>
-        <strong>Python:</strong> The generated script includes a <code style="color:var(--accent)">Backtester</code> class. Feed historical OHLCV data (CSV or via broker API) to <code style="color:var(--accent)">run_backtest()</code>.<br/><br/>
-        <strong>MQL5:</strong> Use MetaTrader 5 Strategy Tester — set symbol to ${symbol}, timeframe to ${tf}, run "Every tick based on real ticks" for most accuracy.<br/><br/>
-        <strong>Java/C/C++:</strong> Compile and run with a historical data CSV. The script's <code style="color:var(--accent)">main()</code> function accepts a data file path argument.<br/><br/>
-        <strong>Key Variables to Optimize:</strong> Lookback period, ATR tolerance for S/R proximity, and stop-loss/take-profit placement.
-      </p>
-    </div>
-    <div class="exp-section">
-      <h3>Deployment Checklist</h3>
-      <p>
-        ✅ Run backtest on minimum 6 months of data<br/>
-        ✅ Forward test on demo account for 4+ weeks<br/>
-        ✅ Verify S/R levels visually on a few signals<br/>
-        ✅ Set max daily loss limit in your broker settings<br/>
-        ✅ Monitor during first week of live trading<br/>
-        ✅ Connect broker API using the Brokers section below
-      </p>
-    </div>
-  `;
+function renderAiNotes(containerId, text) {
+  const body = document.getElementById(containerId);
+  const paragraph = document.createElement('p');
+  paragraph.className = 'ai-notes-text';
+  paragraph.textContent = text;
+  body.replaceChildren(paragraph);
 }
 
 // ─── COPY / DOWNLOAD ──────────────────────────────────────────────────────────
