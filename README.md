@@ -313,7 +313,7 @@ For major changes, please open an issue first to discuss your ideas.
 
 # 👨‍💻 Author
 
-**Shibanshu Das**
+**uxG**
 
 ---
 
